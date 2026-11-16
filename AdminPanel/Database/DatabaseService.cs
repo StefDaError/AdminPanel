@@ -21,7 +21,6 @@ public sealed class DatabaseService
     {
         if (string.IsNullOrEmpty(dbPath))
         {
-
             var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var folder = Path.Combine(appData, "AdminPanel");
             Directory.CreateDirectory(folder);
@@ -29,17 +28,17 @@ public sealed class DatabaseService
         }
 
         _connectionString = $"Data Source={dbPath}";
+        Logger.Log($"DatabaseService создан. Файл БД: {dbPath}");
     }
 
     public void Initialize()
     {
+        Logger.Log("Инициализация схемы БД...");
 
         SQLitePCL.Batteries_V2.Init();
 
-
         using var conn = new SqliteConnection(_connectionString);
         conn.Open();
-
 
         var sql = @"
             PRAGMA foreign_keys = ON;
@@ -96,6 +95,8 @@ public sealed class DatabaseService
 
         using var cmd = new SqliteCommand(sql, conn);
         cmd.ExecuteNonQuery();
+
+        Logger.Log("Схема БД инициализирована успешно.");
     }
 
     public void SaveFromJson(string json, string ipAddress, string platform)
@@ -107,12 +108,17 @@ public sealed class DatabaseService
         }
         catch (JsonException ex)
         {
+            Logger.LogError($"Ошибка парсинга JSON от {ipAddress}", ex);
             throw new InvalidOperationException($"Ошибка парсинга JSON: {ex.Message}", ex);
         }
 
         if (envelope?.Payload is null)
+        {
+            Logger.LogWarn($"Конверт от {ipAddress} не содержит payload.");
             throw new InvalidOperationException("Конверт не содержит payload.");
+        }
 
+        Logger.Log($"Принят пакет от агента '{envelope.AgentId}' ({ipAddress}), версия {envelope.Version}.");
         Save(envelope.AgentId, envelope.Payload, ipAddress, platform);
     }
 
@@ -123,65 +129,75 @@ public sealed class DatabaseService
         using var tx = conn.BeginTransaction();
         var now = DateTime.Now;
 
-        string nodeId;
-        using (var cmd = conn.CreateCommand())
+        try
         {
-            cmd.Transaction = tx;
-            cmd.CommandText = "SELECT NodeId FROM Nodes WHERE DomainName = $dn";
-            cmd.Parameters.AddWithValue("$dn", agentId);
-            nodeId = cmd.ExecuteScalar()?.ToString() ?? Guid.NewGuid().ToString();
+            string nodeId;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT NodeId FROM Nodes WHERE DomainName = $dn";
+                cmd.Parameters.AddWithValue("$dn", agentId);
+                nodeId = cmd.ExecuteScalar()?.ToString() ?? Guid.NewGuid().ToString();
+            }
+
+            Exec(conn, tx, @"
+                INSERT INTO Nodes (NodeId, DomainName, IpAddress, Platform, OsVersion, IsMaster, LastSeen)
+                VALUES ($id, $dn, $ip, $pl, $osv, 0, $ls)
+                ON CONFLICT(DomainName) DO UPDATE SET
+                    IpAddress = excluded.IpAddress,
+                    Platform  = excluded.Platform,
+                    OsVersion = excluded.OsVersion,
+                    LastSeen  = excluded.LastSeen;",
+                ("$id", nodeId), ("$dn", agentId), ("$ip", ipAddress), ("$pl", platform),
+                ("$osv", $"{hw.Os.Caption} {hw.Os.Version}".Trim()),
+                ("$ls", now.ToString(DateFmt)));
+
+            int snapshotId;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+                    INSERT INTO Snapshots (NodeId, CapturedAt) VALUES ($nodeId, $capturedAt);
+                    SELECT last_insert_rowid();";
+                cmd.Parameters.AddWithValue("$nodeId", nodeId);
+                cmd.Parameters.AddWithValue("$capturedAt", now.ToString(DateFmt));
+                snapshotId = Convert.ToInt32(cmd.ExecuteScalar());
+            }
+
+            InsertComponent(conn, tx, snapshotId, nodeId, "CPU", hw.Cpu.Name, null,
+                $"{hw.Cpu.Cores}C/{hw.Cpu.Threads}T @ {hw.Cpu.MaxClockGhz}GHz", now);
+
+            foreach (var ram in hw.RamModules)
+                InsertComponent(conn, tx, snapshotId, nodeId, "RAM", ram.Manufacturer, null,
+                    $"{ram.Type} {ram.SizeBytes / 1024 / 1024 / 1024}GB @ {ram.SpeedMhz}MHz", now);
+
+            foreach (var disk in hw.Disks)
+                InsertComponent(conn, tx, snapshotId, nodeId, "Disk", disk.Model, null,
+                    $"{disk.SizeBytes / 1024 / 1024 / 1024}GB [{disk.InterfaceType}, {disk.MediaType}]", now);
+
+            foreach (var gpu in hw.Gpus)
+                InsertComponent(conn, tx, snapshotId, nodeId, "GPU", gpu.Name, null,
+                    $"VRAM: {(gpu.VramBytes ?? 0) / 1024 / 1024 / 1024}GB, Driver: {gpu.DriverVersion}", now);
+
+            InsertComponent(conn, tx, snapshotId, nodeId, "Motherboard", hw.Motherboard.Product,
+                hw.Motherboard.SerialNumber, hw.Motherboard.Manufacturer, now);
+
+            Exec(conn, tx, @"
+                INSERT INTO OsInfo (SnapshotId, NodeId, Caption, Version, Architecture, CapturedAt)
+                VALUES ($sid, $nid, $cap, $ver, $arch, $capAt);",
+                ("$sid", snapshotId), ("$nid", nodeId), ("$cap", hw.Os.Caption),
+                ("$ver", hw.Os.Version), ("$arch", hw.Os.Architecture),
+                ("$capAt", now.ToString(DateFmt)));
+
+            tx.Commit();
+            Logger.Log($"Данные агента '{agentId}' сохранены в БД (SnapshotId={snapshotId}).");
         }
-
-        Exec(conn, tx, @"
-            INSERT INTO Nodes (NodeId, DomainName, IpAddress, Platform, OsVersion, IsMaster, LastSeen)
-            VALUES ($id, $dn, $ip, $pl, $osv, 0, $ls)
-            ON CONFLICT(DomainName) DO UPDATE SET
-                IpAddress = excluded.IpAddress,
-                Platform  = excluded.Platform,
-                OsVersion = excluded.OsVersion,
-                LastSeen  = excluded.LastSeen;",
-            ("$id", nodeId), ("$dn", agentId), ("$ip", ipAddress), ("$pl", platform),
-            ("$osv", $"{hw.Os.Caption} {hw.Os.Version}".Trim()),
-            ("$ls", now.ToString(DateFmt)));
-
-        int snapshotId;
-        using (var cmd = conn.CreateCommand())
+        catch (Exception ex)
         {
-            cmd.Transaction = tx;
-            cmd.CommandText = @"
-                INSERT INTO Snapshots (NodeId, CapturedAt) VALUES ($nodeId, $capturedAt);
-                SELECT last_insert_rowid();";
-            cmd.Parameters.AddWithValue("$nodeId", nodeId);
-            cmd.Parameters.AddWithValue("$capturedAt", now.ToString(DateFmt));
-            snapshotId = Convert.ToInt32(cmd.ExecuteScalar());
+            Logger.LogError($"Ошибка сохранения данных агента '{agentId}' в БД", ex);
+            tx.Rollback();
+            throw;
         }
-
-        InsertComponent(conn, tx, snapshotId, nodeId, "CPU", hw.Cpu.Name, null,
-            $"{hw.Cpu.Cores}C/{hw.Cpu.Threads}T @ {hw.Cpu.MaxClockGhz}GHz", now);
-
-        foreach (var ram in hw.RamModules)
-            InsertComponent(conn, tx, snapshotId, nodeId, "RAM", ram.Manufacturer, null,
-                $"{ram.Type} {ram.SizeBytes / 1024 / 1024 / 1024}GB @ {ram.SpeedMhz}MHz", now);
-
-        foreach (var disk in hw.Disks)
-            InsertComponent(conn, tx, snapshotId, nodeId, "Disk", disk.Model, null,
-                $"{disk.SizeBytes / 1024 / 1024 / 1024}GB [{disk.InterfaceType}, {disk.MediaType}]", now);
-
-        foreach (var gpu in hw.Gpus)
-            InsertComponent(conn, tx, snapshotId, nodeId, "GPU", gpu.Name, null,
-                $"VRAM: {(gpu.VramBytes ?? 0) / 1024 / 1024 / 1024}GB, Driver: {gpu.DriverVersion}", now);
-
-        InsertComponent(conn, tx, snapshotId, nodeId, "Motherboard", hw.Motherboard.Product,
-            hw.Motherboard.SerialNumber, hw.Motherboard.Manufacturer, now);
-
-        Exec(conn, tx, @"
-            INSERT INTO OsInfo (SnapshotId, NodeId, Caption, Version, Architecture, CapturedAt)
-            VALUES ($sid, $nid, $cap, $ver, $arch, $capAt);",
-            ("$sid", snapshotId), ("$nid", nodeId), ("$cap", hw.Os.Caption),
-            ("$ver", hw.Os.Version), ("$arch", hw.Os.Architecture),
-            ("$capAt", now.ToString(DateFmt)));
-
-        tx.Commit();
     }
 
     private static void InsertComponent(SqliteConnection conn, SqliteTransaction tx,
@@ -232,6 +248,7 @@ public sealed class DatabaseService
                 SnapshotCount = reader.GetInt32(6)
             });
         }
+        Logger.Log($"GetAllAgents(): получено {result.Count} агентов.");
         return result;
     }
 
@@ -241,7 +258,6 @@ public sealed class DatabaseService
         using var conn = new SqliteConnection(_connectionString);
         conn.Open();
         using var cmd = conn.CreateCommand();
-
 
         cmd.CommandText = @"
             SELECT Category, Name, Specs FROM Components
@@ -263,16 +279,52 @@ public sealed class DatabaseService
                 Specs = reader.IsDBNull(2) ? "" : reader.GetString(2)
             });
         }
+        Logger.Log($"GetLatestComponents('{nodeId}'): {result.Count} компонентов.");
         return result;
     }
-    public void ClearAllData()
+
+    public List<(string DomainName, ComponentItem Item)> GetAllLatestComponents()
     {
+        var result = new List<(string, ComponentItem)>();
         using var conn = new SqliteConnection(_connectionString);
         conn.Open();
         using var cmd = conn.CreateCommand();
 
-       
+        cmd.CommandText = @"
+        SELECT n.DomainName, c.Category, c.Name, c.Specs
+        FROM Components c
+        JOIN Nodes n ON n.NodeId = c.NodeId
+        WHERE c.SnapshotId = (
+            SELECT MAX(s.SnapshotId) FROM Snapshots s WHERE s.NodeId = c.NodeId
+        )
+        ORDER BY n.DomainName, c.Category, c.Name;";
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            result.Add((
+                reader.GetString(0),
+                new ComponentItem
+                {
+                    Category = reader.GetString(1),
+                    Name = reader.IsDBNull(2) ? "" : reader.GetString(2),
+                    Specs = reader.IsDBNull(3) ? "" : reader.GetString(3)
+                }));
+        }
+        Logger.Log($"GetAllLatestComponents(): {result.Count} строк для экспорта.");
+        return result;
+    }
+
+    public void ClearAllData()
+    {
+        Logger.Log("Очистка всех данных БД...");
+        using var conn = new SqliteConnection(_connectionString);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+
         cmd.CommandText = "DELETE FROM Nodes;";
         cmd.ExecuteNonQuery();
+
+        Logger.Log("Все данные БД удалены.");
     }
 }

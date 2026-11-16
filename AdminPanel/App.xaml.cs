@@ -5,22 +5,32 @@ namespace AdminPanel;
 
 public partial class App : Application
 {
-    // Глобальный доступ к БД для всего приложения
     public static DatabaseService Database { get; private set; } = null!;
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        Logger.Init();
+
         base.OnStartup(e);
 
-        // 1. Инициализация нативного SQLite (лечит ошибку SQLitePCL.raw.SetProvider)
-        SQLitePCL.Batteries_V2.Init();
+        try
+        {
+            SQLitePCL.Batteries_V2.Init();
+            Logger.Log("SQLitePCL инициализирован.");
 
-        // 2. Создание и инициализация БД (один раз при запуске)
-        Database = new DatabaseService();
-        Database.Initialize();
+            Database = new DatabaseService();
+            Database.Initialize();
 
-        // 3. Запуск главного окна вручную
-        var mainWindow = new MainWindow();
-        mainWindow.Show();
+            var mainWindow = new MainWindow();
+            mainWindow.Show();
+            Logger.Log("Главное окно открыто.");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError("Критическая ошибка при старте приложения", ex);
+            MessageBox.Show($"Не удалось запустить приложение:\n{ex.Message}",
+                "Критическая ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+        }
     }
 }
