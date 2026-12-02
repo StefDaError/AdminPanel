@@ -13,7 +13,6 @@ public sealed class WebSocketServer
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
 
-    // Блокировка для потокобезопасности (чтобы Start и Stop не конфликтовали)
     private readonly object _lock = new object();
 
     public event Action? AgentConnected;
@@ -36,33 +35,32 @@ public sealed class WebSocketServer
                 return;
             }
 
-            // Если старый объект остался, но мертв — принудительно зачищаем
             CleanupListener();
 
             Logger.Log($"Запуск HttpListener на порту {_port}...");
             var newListener = new HttpListener();
-            newListener.Prefixes.Add($"http://+:{_port}/");
+            newListener.Prefixes.Add($"https://+:{_port}/");
 
             try
             {
                 newListener.Start();
-                _listener = newListener; // Присваиваем только после успешного старта
-                Logger.Log($"HttpListener запущен на http://+:{_port}/");
+                _listener = newListener; 
+                Logger.Log($"HttpListener запущен на https://+:{_port}/");
             }
-            catch (HttpListenerException ex) when (ex.ErrorCode == 5) // Нет прав
+            catch (HttpListenerException ex) when (ex.ErrorCode == 5) 
             {
-                Logger.LogWarn($"Нет прав на http://+:{_port}/. Откат на localhost.");
-                newListener.Close(); // Уничтожаем сломанный объект
+                Logger.LogWarn($"Нет прав на https://+:{_port}/. Откат на localhost.");
+                newListener.Close(); 
 
-                // Создаем НОВЫЙ для отката
+
                 newListener = new HttpListener();
-                newListener.Prefixes.Add($"http://localhost:{_port}/");
+                newListener.Prefixes.Add($"https://localhost:{_port}/");
 
                 try
                 {
                     newListener.Start();
                     _listener = newListener;
-                    Logger.Log($"HttpListener запущен на http://localhost:{_port}/");
+                    Logger.Log($"HttpListener запущен на https://localhost:{_port}/");
                     Error?.Invoke("Нет прав для сети. Сервер работает только для localhost. Запустите от имени Администратора.");
                 }
                 catch (Exception inner)
@@ -70,7 +68,7 @@ public sealed class WebSocketServer
                     Logger.LogError("Не удалось запустить HttpListener на localhost", inner);
                     newListener.Close();
                     Error?.Invoke($"Не удалось запустить сервер: {inner.Message}");
-                    return; // Выходим, если не удалось
+                    return; 
                 }
             }
             catch (Exception ex)
@@ -78,7 +76,7 @@ public sealed class WebSocketServer
                 Logger.LogError("Не удалось запустить HttpListener", ex);
                 newListener.Close();
                 Error?.Invoke($"Не удалось запустить сервер: {ex.Message}");
-                return; // Выходим, если не удалось
+                return; 
             }
 
             _cts = new CancellationTokenSource();

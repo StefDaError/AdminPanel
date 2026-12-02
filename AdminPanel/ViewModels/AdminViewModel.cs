@@ -96,7 +96,7 @@ public sealed class AdminViewModel : INotifyPropertyChanged
         {
             Logger.Log("Запуск WebSocket-сервера...");
 
-            // Временно подписываемся на ошибку, чтобы поймать провал запуска
+
             bool startFailed = false;
             Action<string> errorHandler = (msg) => startFailed = true;
             _server.Error += errorHandler;
@@ -108,7 +108,7 @@ public sealed class AdminViewModel : INotifyPropertyChanged
             if (startFailed)
             {
                 Logger.LogWarn("Сервер не запустился, UI остается в состоянии 'Остановлен'.");
-                return; // Выходим, не меняя _isRunning на true
+                return; 
             }
 
             _isRunning = true;
@@ -124,7 +124,7 @@ public sealed class AdminViewModel : INotifyPropertyChanged
                 Logger.LogWarn($"Не удалось определить локальный IP, используется localhost: {ex.Message}");
             }
 
-            AgentUrl = $"ws://{localIp}:9000/";
+            AgentUrl = $"wss://{localIp}:9000/";
             UpdateStatus("Слушаю порт 9000");
             CommandManager.InvalidateRequerySuggested();
 

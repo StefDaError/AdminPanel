@@ -11,6 +11,15 @@ public sealed class DatabaseService
     private readonly string _connectionString;
     private const string DateFmt = "yyyy-MM-dd HH:mm:ss";
 
+    private static string FormatVram(long? bytes)
+    {
+        if (bytes is not > 0) return "n/a";
+        const long GB = 1024L * 1024 * 1024;
+        return bytes >= GB
+            ? $"{bytes.Value / (double)GB:0.##} GB"
+            : $"{bytes.Value / 1024 / 1024} MB";
+    }
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -177,7 +186,7 @@ public sealed class DatabaseService
 
             foreach (var gpu in hw.Gpus)
                 InsertComponent(conn, tx, snapshotId, nodeId, "GPU", gpu.Name, null,
-                    $"VRAM: {(gpu.VramBytes ?? 0) / 1024 / 1024 / 1024}GB, Driver: {gpu.DriverVersion}", now);
+                    $"VRAM: {FormatVram(gpu.VramBytes)}, Driver: {gpu.DriverVersion}", now);
 
             InsertComponent(conn, tx, snapshotId, nodeId, "Motherboard", hw.Motherboard.Product,
                 hw.Motherboard.SerialNumber, hw.Motherboard.Manufacturer, now);
